@@ -30,6 +30,9 @@ class Staff(UserMixin, db.Model):
     # Admin-controlled: allows a specific agent to edit customer records they wouldn't otherwise touch.
     agent_edit_permission = db.Column(db.Boolean, default=False, nullable=False)
 
+    # Admin-controlled: allows admin to reverse loans (extra safeguard beyond admin role)
+    reverse_loans_permission = db.Column(db.Boolean, default=False, nullable=False)
+
     # Login security
     failed_login_attempts = db.Column(db.Integer, default=0, nullable=False)
     locked_until = db.Column(db.DateTime, nullable=True)
@@ -98,7 +101,7 @@ class Staff(UserMixin, db.Model):
 
     @property
     def can_record_repayments(self):
-        return self.role in ("admin", "office_staff")
+        return self.role in ("admin", "office_staff", "agent")
 
     @property
     def can_record_expenses(self):
@@ -115,6 +118,10 @@ class Staff(UserMixin, db.Model):
     @property
     def can_manage_business_day(self):
         return self.role == "admin"
+
+    @property
+    def can_reverse_loans(self):
+        return self.role == "admin" and self.reverse_loans_permission
 
     # flask-login requires an active account to allow login
     @property
@@ -229,6 +236,7 @@ class Guarantor(db.Model):
 class TermType(str, enum.Enum):
     DAILY = "daily"
     WEEKLY = "weekly"
+    BIWEEKLY = "biweekly"
     MONTHLY = "monthly"
 
 
@@ -253,7 +261,7 @@ class Loan(db.Model):
     installment_amount = db.Column(db.Float, nullable=False)
     number_of_installments = db.Column(db.Integer, nullable=False)
 
-    status = db.Column(db.String(20), nullable=False, default="active")  # active | completed | defaulted
+    status = db.Column(db.String(20), nullable=False, default="active")  # active | completed | defaulted | cancelled
 
     # Guarantor is EITHER an existing customer OR a freshly-entered person — exactly one should be set.
     guarantor_customer_id = db.Column(db.Integer, db.ForeignKey("customers.id"), nullable=True)
@@ -262,8 +270,14 @@ class Loan(db.Model):
     created_by_id = db.Column(db.Integer, db.ForeignKey("staff.id"), nullable=True)
     created_at = db.Column(db.DateTime, default=db.func.now())
 
+    # Reversal tracking
+    reversed_at = db.Column(db.DateTime, nullable=True)
+    reversed_by_id = db.Column(db.Integer, db.ForeignKey("staff.id"), nullable=True)
+    reversal_reason = db.Column(db.Text, nullable=True)
+
     guarantor_customer = db.relationship("Customer", foreign_keys=[guarantor_customer_id])
     guarantor = db.relationship("Guarantor", foreign_keys=[guarantor_id])
+    reversed_by = db.relationship("Staff", foreign_keys=[reversed_by_id])
 
     repayments = db.relationship("Repayment", backref="loan", lazy="dynamic",
                                   cascade="all, delete-orphan", order_by="Repayment.date")
@@ -342,6 +356,10 @@ class Loan(db.Model):
             # First payment due 1 week after disbursement, then weekly thereafter
             base_date = last_payment_date if (has_last_payment and last_payment_date) else self.start_date
             return base_date + timedelta(weeks=1)
+        elif self.term_type == TermType.BIWEEKLY.value:
+            # First payment due 2 weeks after disbursement, then every 2 weeks thereafter
+            base_date = last_payment_date if (has_last_payment and last_payment_date) else self.start_date
+            return base_date + timedelta(weeks=2)
         else:  # daily
             # First payment due 1 week after disbursement, then business days thereafter
             if has_last_payment and last_payment_date:
@@ -383,6 +401,10 @@ class Loan(db.Model):
         return abs(days_until) if days_until is not None and days_until < 0 else 0
 
     def refresh_status(self):
+        # Don't update status if loan is cancelled
+        if self.status == "cancelled":
+            return
+
         if self.outstanding_balance <= 0:
             self.status = "completed"
         elif self.is_overdue:
@@ -391,25 +413,40 @@ class Loan(db.Model):
             if self.status == "completed":
                 self.status = "active"
 
+    @property
+    def can_be_reversed(self):
+        """Check if loan can be reversed (no repayments required)."""
+        if self.status != "active":
+            return False
+
+        # Check if loan has any repayments
+        if self.amount_paid > 0:
+            return False
+
+        return True
+
     @staticmethod
     def compute_schedule(principal, monthly_rate, term_type, duration_value, start_date):
         """
         Return (end_date, total_interest, total_repayable, installment_amount, num_installments).
 
         duration_value is a count in whatever unit term_type implies:
-          - monthly: number of months (e.g. 4)
-          - weekly:  number of weeks (e.g. 6)
-          - daily:   number of weekdays (Mon-Fri) in the loan term. Weekends are
-                     skipped, so the installment count is based on business days.
+          - monthly:  number of months (e.g. 4)
+          - weekly:   number of weeks (e.g. 6)
+          - biweekly: number of two-week periods (e.g. 3)
+          - daily:    number of weekdays (Mon-Fri) in the loan term. Weekends are
+                      skipped, so the installment count is based on business days.
 
         Interest is charged per month at monthly_rate. Weekly durations are converted
         to a month-equivalent using the standard microfinance approximation of 4 weeks
-        per month. Daily durations accrue interest on weekdays only, so the month-
-        equivalent is the business-day count divided by 20 (5 weekdays/week x 4 weeks/month).
-        
+        per month (biweekly periods count as half a month each). Daily durations
+        accrue interest on weekdays only, so the month-equivalent is the business-day
+        count divided by 20 (5 weekdays/week x 4 weeks/month).
+
         Payment schedule:
         - Monthly loans: First payment 1 month after disbursement, then monthly
         - Weekly loans: First payment 1 week after disbursement, then weekly
+        - Biweekly loans: First payment 2 weeks after disbursement, then every 2 weeks
         - Daily loans: First payment 1 week after disbursement, then business days
         """
         duration_value = max(1, int(duration_value))
@@ -422,6 +459,11 @@ class Loan(db.Model):
         elif term_type == TermType.WEEKLY.value:
             end_date = start_date + timedelta(weeks=duration_value)
             effective_months = duration_value / 4.0
+            num_installments = duration_value
+        elif term_type == TermType.BIWEEKLY.value:
+            # Each period is two weeks; ~2 periods per month for interest purposes
+            end_date = start_date + timedelta(weeks=2 * duration_value)
+            effective_months = duration_value / 2.0
             num_installments = duration_value
         else:  # daily -> weekdays only (Mon-Fri), weekends excluded
             # Start payments 1 week after disbursement, then count business days
@@ -594,6 +636,34 @@ class Expense(db.Model):
 
     def __repr__(self):
         return f"<Expense {self.expense_code}>"
+
+
+# ---------------------------------------------------------------------------
+# Audit log for loan reversals
+# ---------------------------------------------------------------------------
+class LoanReversalLog(db.Model):
+    __tablename__ = "loan_reversal_logs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    loan_id = db.Column(db.Integer, db.ForeignKey("loans.id"), nullable=False)
+    loan_code = db.Column(db.String(20), nullable=False)
+    customer_id = db.Column(db.Integer, db.ForeignKey("customers.id"), nullable=False)
+    customer_name = db.Column(db.String(120), nullable=False)
+    principal_amount = db.Column(db.Float, nullable=False)
+
+    reversed_by_id = db.Column(db.Integer, db.ForeignKey("staff.id"), nullable=False)
+    reversed_by_name = db.Column(db.String(120), nullable=False)
+    reversed_at = db.Column(db.DateTime, nullable=False, default=db.func.now())
+
+    reason = db.Column(db.Text, nullable=False)
+    ip_address = db.Column(db.String(45), nullable=True)  # IPv6-compatible
+
+    loan = db.relationship("Loan")
+    customer = db.relationship("Customer")
+    reversed_by = db.relationship("Staff")
+
+    def __repr__(self):
+        return f"<LoanReversalLog {self.loan_code} by {self.reversed_by_name}>"
 
 
 def current_cash_in_hand():

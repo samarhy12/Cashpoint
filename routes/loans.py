@@ -6,7 +6,7 @@ from flask_login import login_required, current_user
 
 from extensions import db
 from models import (
-    Customer, Loan, Repayment, CashTransaction, Guarantor, Staff, Notification,
+    Customer, Loan, Repayment, CashTransaction, Guarantor, Staff, Notification, LoanReversalLog,
     subtract_years, is_business_day_open, generate_transaction_id,
 )
 from image_utils import validate_and_save_image
@@ -14,8 +14,8 @@ from pagination_utils import paginate_items
 
 bp = Blueprint("loans", __name__, url_prefix="/loans")
 
-TERM_TYPES = ("daily", "weekly", "monthly")
-DURATION_UNIT_LABEL = {"daily": "days", "weekly": "weeks", "monthly": "months"}
+TERM_TYPES = ("daily", "weekly", "biweekly", "monthly")
+DURATION_UNIT_LABEL = {"daily": "days", "weekly": "weeks", "biweekly": "two-week periods", "monthly": "months"}
 
 
 def can_disburse_required(view):
@@ -31,6 +31,15 @@ def can_record_repayments_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
         if not current_user.can_record_repayments:
+            abort(403)
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def can_reverse_loans_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if not current_user.can_reverse_loans:
             abort(403)
         return view(*args, **kwargs)
     return wrapped
@@ -68,7 +77,7 @@ def _resolve_interest_rate(form, errors):
 @bp.route("/")
 @login_required
 def list_loans():
-    status_filter = request.args.get("status", "all")
+    status_filter = request.args.get("status", "active")
     page = request.args.get("page", 1, type=int)
     per_page = current_app.config["DEFAULT_PAGE_SIZE"]
     query = Loan.query
@@ -78,14 +87,42 @@ def list_loans():
         loans_all = [l for l in loans_all if l.is_overdue]
     elif status_filter in ("active", "completed"):
         loans_all = [l for l in loans_all if l.status == status_filter and not (status_filter == "active" and l.is_overdue)]
+    elif status_filter == "cancelled":
+        loans_all = [l for l in loans_all if l.status == "cancelled"]
 
     pagination = paginate_items(loans_all, page, per_page)
+
+    # Calculate summary statistics
+    all_loans = Loan.query.all()
+    active_loans = [l for l in all_loans if l.status == "active"]
+    overdue_loans = [l for l in all_loans if l.is_overdue]
+    completed_loans = [l for l in all_loans if l.status == "completed"]
+    cancelled_loans = [l for l in all_loans if l.status == "cancelled"]
+
+    total_outstanding = sum(l.outstanding_balance for l in active_loans)
+    total_overdue = sum(l.outstanding_balance for l in overdue_loans)
+    total_principal = sum(l.principal for l in active_loans)
+    total_repayable = sum(l.total_repayable for l in active_loans)
+
+    stats = {
+        "total_loans": len(all_loans),
+        "active_loans": len(active_loans),
+        "overdue_loans": len(overdue_loans),
+        "completed_loans": len(completed_loans),
+        "cancelled_loans": len(cancelled_loans),
+        "total_outstanding": total_outstanding,
+        "total_overdue": total_overdue,
+        "total_principal": total_principal,
+        "total_repayable": total_repayable,
+    }
+
     return render_template(
         "loans/list.html",
         loans=pagination.items,
         status_filter=status_filter,
         pagination=pagination,
         query_params={"status": status_filter} if status_filter != "all" else {},
+        stats=stats,
     )
 
 
@@ -236,6 +273,23 @@ def new_loan():
     relationships = ["Spouse", "Parent", "Sibling", "Child", "Friend", "Colleague", "Relative", "Other"]
     standard_rate_pct = current_app.config["MONTHLY_INTEREST_RATE"] * 100
 
+    # Find previous guarantor for repeat customers
+    previous_guarantor = None
+    previous_guarantor_type = None
+    if customer_id:
+        customer = Customer.query.get(customer_id)
+        if customer:
+            # Find the most recent completed loan for this customer
+            previous_loan = Loan.query.filter_by(customer_id=customer.id, status="completed") \
+                .order_by(Loan.created_at.desc()).first()
+            if previous_loan:
+                if previous_loan.guarantor_customer_id:
+                    previous_guarantor = Customer.query.get(previous_loan.guarantor_customer_id)
+                    previous_guarantor_type = "existing"
+                elif previous_loan.guarantor_id:
+                    previous_guarantor = Guarantor.query.get(previous_loan.guarantor_id)
+                    previous_guarantor_type = "new"
+
     if request.method == "POST":
         if not is_business_day_open():
             flash("The business day is closed. Open the day before disbursing loans.", "error")
@@ -261,6 +315,17 @@ def new_loan():
                     f"{customer.full_name} already has an active loan "
                     f"({existing_active.loan_code}) and cannot be given another until it is completed."
                 )
+
+            # Recalculate previous guarantor for form validation error case
+            previous_loan = Loan.query.filter_by(customer_id=customer.id, status="completed") \
+                .order_by(Loan.created_at.desc()).first()
+            if previous_loan:
+                if previous_loan.guarantor_customer_id:
+                    previous_guarantor = Customer.query.get(previous_loan.guarantor_customer_id)
+                    previous_guarantor_type = "existing"
+                elif previous_loan.guarantor_id:
+                    previous_guarantor = Guarantor.query.get(previous_loan.guarantor_id)
+                    previous_guarantor_type = "new"
 
         try:
             principal = float(principal_raw)
@@ -348,7 +413,8 @@ def new_loan():
                                     selected_customer_id=cid, today=date.today().isoformat(),
                                     id_types=id_types, employment_statuses=employment_statuses, genders=genders,
                                     relationships=relationships,
-                                    max_dob=max_allowed_dob().isoformat(), standard_rate_pct=standard_rate_pct)
+                                    max_dob=max_allowed_dob().isoformat(), standard_rate_pct=standard_rate_pct,
+                                    previous_guarantor=previous_guarantor, previous_guarantor_type=previous_guarantor_type)
 
         end_date, total_interest, total_repayable, installment, num_installments = Loan.compute_schedule(
             principal, rate, term_type, duration_value, start_date
@@ -405,7 +471,58 @@ def new_loan():
                             selected_customer_id=customer_id, today=date.today().isoformat(),
                             id_types=id_types, employment_statuses=employment_statuses, genders=genders,
                             relationships=relationships,
-                            max_dob=max_allowed_dob().isoformat(), standard_rate_pct=standard_rate_pct)
+                            max_dob=max_allowed_dob().isoformat(), standard_rate_pct=standard_rate_pct,
+                            previous_guarantor=previous_guarantor, previous_guarantor_type=previous_guarantor_type)
+
+
+@bp.route("/previous-guarantor/<int:customer_id>")
+@login_required
+def get_previous_guarantor(customer_id):
+    """AJAX endpoint: Get previous guarantor for a customer with completed loans."""
+    customer = Customer.query.get_or_404(customer_id)
+
+    # Find the most recent completed loan for this customer
+    previous_loan = Loan.query.filter_by(customer_id=customer.id, status="completed") \
+        .order_by(Loan.created_at.desc()).first()
+
+    if not previous_loan:
+        return jsonify({"has_previous": False})
+
+    guarantor_data = None
+    guarantor_type = None
+
+    if previous_loan.guarantor_customer_id:
+        guarantor = Customer.query.get(previous_loan.guarantor_customer_id)
+        if guarantor:
+            guarantor_data = {
+                "id": guarantor.id,
+                "full_name": guarantor.full_name,
+                "customer_code": guarantor.customer_code
+            }
+            guarantor_type = "existing"
+    elif previous_loan.guarantor_id:
+        guarantor = Guarantor.query.get(previous_loan.guarantor_id)
+        if guarantor:
+            guarantor_data = {
+                "full_name": guarantor.full_name,
+                "gender": guarantor.gender,
+                "date_of_birth": guarantor.date_of_birth.isoformat() if guarantor.date_of_birth else None,
+                "phone_number": guarantor.phone_number,
+                "id_type": guarantor.id_type,
+                "id_number": guarantor.id_number,
+                "residential_address": guarantor.residential_address,
+                "occupation": guarantor.occupation,
+                "employment_status": guarantor.employment_status,
+                "business_type": guarantor.business_type,
+                "relationship_to_customer": guarantor.relationship_to_customer
+            }
+            guarantor_type = "new"
+
+    return jsonify({
+        "has_previous": True,
+        "guarantor_type": guarantor_type,
+        "guarantor": guarantor_data
+    })
 
 
 @bp.route("/preview")
@@ -563,6 +680,10 @@ def record_repayment(loan_id):
         pay_date = date.today()
         errors.append("Payment date is not valid.")
 
+    # Agents always collect for themselves — the picker is hidden in the UI and
+    # any submitted value is ignored here.
+    if current_user.is_agent:
+        agent_id = current_user.id
     agent = Staff.query.filter_by(id=agent_id, role="agent").first() if agent_id else None
     if not agent:
         errors.append("Please select which agent collected this payment.")
@@ -605,3 +726,106 @@ def record_repayment(loan_id):
 
     flash(f"Repayment of GHS {amount:,.2f} recorded for {agent.full_name}.", "success")
     return redirect(url_for("loans.repayment_receipt", loan_id=loan.id, repayment_id=repayment.id))
+
+
+@bp.route("/<int:loan_id>/reverse", methods=["GET", "POST"])
+@login_required
+@can_reverse_loans_required
+def reverse_loan(loan_id):
+    """Reverse a mistakenly disbursed loan with multiple safeguards."""
+    loan = Loan.query.get_or_404(loan_id)
+
+    # Multi-layer safeguards
+    errors = []
+
+    # 1. Check if loan can be reversed (no repayments allowed)
+    if not loan.can_be_reversed:
+        if loan.status != "active":
+            errors.append(f"Cannot reverse loan with status '{loan.status}'. Only active loans can be reversed.")
+        elif loan.amount_paid > 0:
+            errors.append(f"Cannot reverse loan with repayments. This loan has GHS {loan.amount_paid:,.2f} already paid.")
+
+    # 2. Check if business day is open
+    if not is_business_day_open():
+        errors.append("The business day is closed. Loan reversals can only be performed when the business day is open.")
+
+    if errors:
+        for e in errors:
+            flash(e, "error")
+        return redirect(url_for("loans.view_loan", loan_id=loan.id))
+
+    if request.method == "POST":
+        # 3. Password re-authentication
+        password = request.form.get("password", "")
+        if not current_user.check_password(password):
+            flash("Incorrect password. Please re-enter your password to confirm the reversal.", "error")
+            return render_template("loans/reverse_confirm.html", loan=loan)
+
+        # 4. Explicit reason requirement
+        reason = request.form.get("reason", "").strip()
+        if not reason or len(reason) < 10:
+            flash("Please provide a detailed reason for the reversal (at least 10 characters).", "error")
+            return render_template("loans/reverse_confirm.html", loan=loan, reason=reason)
+
+        # 5. Final confirmation
+        confirm = request.form.get("confirm")
+        if confirm != "REVERSE":
+            flash("Please type 'REVERSE' to confirm this action.", "error")
+            return render_template("loans/reverse_confirm.html", loan=loan, reason=reason)
+
+        # Perform the reversal
+        try:
+            # Find and delete the disbursement cash transaction
+            disbursement_tx = CashTransaction.query.filter_by(
+                loan_id=loan.id,
+                tx_type="disbursement"
+            ).first()
+
+            if disbursement_tx:
+                db.session.delete(disbursement_tx)
+
+            # Create reversal cash transaction to restore the cash
+            reversal_tx = CashTransaction(
+                tx_type="reversal",
+                amount=abs(loan.principal),  # Positive amount to restore cash
+                description=f"Loan reversal: {loan.loan_code} - {loan.customer.full_name}",
+                loan_id=loan.id,
+                customer_id=loan.customer_id,
+                staff_id=current_user.id,
+                date=date.today(),
+            )
+            db.session.add(reversal_tx)
+
+            # Update loan status and reversal tracking
+            loan.status = "cancelled"
+            loan.reversed_at = datetime.now()
+            loan.reversed_by_id = current_user.id
+            loan.reversal_reason = reason
+
+            # Create audit log
+            ip_address = request.remote_addr or None
+
+            reversal_log = LoanReversalLog(
+                loan_id=loan.id,
+                loan_code=loan.loan_code,
+                customer_id=loan.customer_id,
+                customer_name=loan.customer.full_name,
+                principal_amount=loan.principal,
+                reversed_by_id=current_user.id,
+                reversed_by_name=current_user.full_name,
+                reason=reason,
+                ip_address=ip_address,
+            )
+            db.session.add(reversal_log)
+
+            db.session.commit()
+
+            flash(f"Loan {loan.loan_code} has been successfully reversed. Cash ledger has been restored.", "success")
+            return redirect(url_for("loans.view_loan", loan_id=loan.id))
+
+        except Exception as e:
+            db.session.rollback()
+            flash(f"Error reversing loan: {str(e)}", "error")
+            return redirect(url_for("loans.view_loan", loan_id=loan.id))
+
+    return render_template("loans/reverse_confirm.html", loan=loan)

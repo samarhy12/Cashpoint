@@ -1,8 +1,8 @@
 import os
-from datetime import date
+from datetime import date, datetime
 
-from flask import Flask, render_template, redirect, url_for, request
-from flask_login import LoginManager, current_user
+from flask import Flask, render_template, redirect, url_for, request, session, flash, current_app
+from flask_login import LoginManager, current_user, logout_user
 from flask_migrate import Migrate
 
 from config import Config
@@ -36,6 +36,7 @@ def create_app(config_class=Config):
     from routes.agents import bp as agents_bp
     from routes.business import bp as business_bp
     from routes.notifications import bp as notifications_bp
+    from routes.reports import bp as reports_bp
 
     app.register_blueprint(auth_bp)
     app.register_blueprint(dashboard_bp)
@@ -46,12 +47,34 @@ def create_app(config_class=Config):
     app.register_blueprint(agents_bp)
     app.register_blueprint(business_bp)
     app.register_blueprint(notifications_bp)
+    app.register_blueprint(reports_bp)
 
     # -----------------------------------------------------------------
     # Access control
     # -----------------------------------------------------------------
     ALWAYS_ALLOWED_ENDPOINTS = {"static", "auth.logout", "dashboard.system_closed"}
     PASSWORD_CHANGE_ALLOWED_ENDPOINTS = ALWAYS_ALLOWED_ENDPOINTS | {"auth.change_password"}
+
+    @app.before_request
+    def enforce_session_timeout():
+        """Log out authenticated users after SESSION_TIMEOUT_SECONDS of inactivity."""
+        if not current_user.is_authenticated:
+            return None
+
+        timeout = current_app.config["SESSION_TIMEOUT_SECONDS"]
+        last_raw = session.get("last_activity")
+        if last_raw:
+            try:
+                last_activity = datetime.fromisoformat(last_raw)
+            except (TypeError, ValueError):
+                last_activity = None
+            if last_activity and (datetime.now() - last_activity).total_seconds() > timeout:
+                logout_user()
+                flash("Your session has expired due to inactivity. Please sign in again.", "info")
+                return redirect(url_for("auth.login"))
+
+        session["last_activity"] = datetime.now().isoformat()
+        return None
 
     @app.before_request
     def enforce_access_rules():

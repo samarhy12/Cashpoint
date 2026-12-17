@@ -56,7 +56,8 @@ class Config:
     # Only set the cookie's Secure flag when actually serving over HTTPS (set FORCE_HTTPS=1 in production).
     SESSION_COOKIE_SECURE = os.environ.get("FORCE_HTTPS", "0") == "1"
 
-    PERMANENT_SESSION_LIFETIME = timedelta(hours=12)     # default session length
+    PERMANENT_SESSION_LIFETIME = timedelta(hours=12)     # absolute session cap
+    SESSION_TIMEOUT_SECONDS = int(os.environ.get("SESSION_TIMEOUT_SECONDS", "180"))  # log out after this much inactivity
     REMEMBER_COOKIE_DURATION = timedelta(days=14)        # only used if "Remember me" is checked
     DEFAULT_PAGE_SIZE = 20
     REMEMBER_COOKIE_HTTPONLY = True

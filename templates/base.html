@@ -118,6 +118,22 @@
             </svg>
             Dashboard
           </a>
+          <a
+            class="nav-link {{ 'active' if request.endpoint in ['reports.index','reports.today_payments'] }}"
+            href="{{ url_for('reports.index') }}"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+            >
+              <path d="M4 19V5a1 1 0 0 1 1-1h8l6 6v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z" />
+              <path d="M13 4v5a1 1 0 0 0 1 1h5" />
+              <path d="M9 17v-4M12.5 17v-6M16 17v-2" />
+            </svg>
+            Reports
+          </a>
 
           <div
             class="text-[10.5px] uppercase tracking-wider text-white/40 mt-4 mb-2 px-2"
@@ -377,17 +393,18 @@
             {% if global_cash_in_hand is not none %}
             <div
               class="flex items-center gap-2 sm:gap-2.5 bg-navy-800 text-white px-3 sm:px-4 py-2 rounded text-xs sm:text-[13px] flex-shrink-0"
+              x-data="{ showCash: false, cashAmount: 'GHS {{ "{:,.2f}".format(global_cash_in_hand) }}' }"
+              @cash-toggle.window="showCash = $event.detail"
             >
               <span
                 class="hidden sm:inline text-white/55 text-[11px] uppercase tracking-wide"
                 >Cash in hand</span
               >
               <span
-                id="header-cash-amount"
-                data-cash-amount="GHS {{ "{:,.2f}".format(global_cash_in_hand) }}"
                 class="font-mono font-semibold text-gold-400 whitespace-nowrap"
-                style="filter: blur(4px);"
-              >••••••••</span>
+                x-text="showCash ? cashAmount : '••••••••'"
+                :style="!showCash ? 'filter: blur(4px);' : ''"
+              ></span>
             </div>
             {% endif %}
             
