@@ -155,6 +155,10 @@ def main():
 
     # --- verify ---
     insp = inspect(engine)
+    tables = insp.get_table_names()
+    if "staff" not in tables or "loans" not in tables:
+        print("[ERROR] staff/loans tables not found — is the database correct?")
+        sys.exit(1)
     staff_cols = [c["name"] for c in insp.get_columns("staff")]
     loans_cols = [c["name"] for c in insp.get_columns("loans")]
     assert "reverse_loans_permission" in staff_cols
